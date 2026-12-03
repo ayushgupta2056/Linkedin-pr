@@ -27,7 +27,8 @@ Fixes #<ISSUE_NUMBER>
 - `tests/integration/test_playwright_journey.py`: a real-Chromium journey through `run_project` presses (Tapped), long-presses (Held long) and drags a card onto a column (Card moved to Done) on a new `gestures.html` fixture. Two table rows check that a pinch, and a gesture on a phone profile, fail the step with Playwright's reason after one try.
 - `tests/units/engines/drivers/test_appium_touch_gesture.py`: the exact W3C payload the Appium server gets for a long press, a drag and a two-finger pinch, and that a desktop session refuses with E0105 without sending anything.
 - `poetry run pre-commit run` passes on every changed file (ruff, bandit, layers, sonar-lint, check_tests).
-- Full `poetry run pytest`: see the comment below.
+- Full `poetry run pytest` passes, apart from `test_selenium_journey.py`, which fails identically on untouched `main` in my environment (ChromeDriver/Chrome version mismatch).
+- `CLAUDE.md` line anchors updated for the shifted symbols (`test_claude_md_anchors` passes).
 
 ## Follow-ups
 - Selenium `touch_gesture` (mouse pointer through `ActionBuilder`).

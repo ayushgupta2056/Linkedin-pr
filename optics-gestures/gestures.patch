@@ -1,0 +1,439 @@
+diff --git a/optics_framework/api/action_keyword.py b/optics_framework/api/action_keyword.py
+index b33026d..5034922 100644
+--- a/optics_framework/api/action_keyword.py
++++ b/optics_framework/api/action_keyword.py
+@@ -196,6 +196,8 @@ def _raise_option_not_found(dropdown_element: str, option: str, interactive: Lis
+ 
+ MAX_REPEAT = 100
+ _MAX_SCREEN_PX = 16_384
++_MAX_GESTURE_MS = 60_000
++_MIN_PINCH_SCALE, _MAX_PINCH_SCALE = 0.1, 10
+ 
+ 
+ def _bounded(value: Any, name: str, low: int, high: int, parse: Callable[[Any], Any] = int) -> Any:
+@@ -225,6 +227,17 @@ def _percent(value: Any, name: str, parse: Callable[[Any], Any] = float) -> Any:
+     return _bounded(value, name, 0, 100, parse)
+ 
+ 
++def _gesture_ms(value: Any, name: str) -> int:
++    return _bounded(value, name, 0, _MAX_GESTURE_MS)
++
++
++def _pinch_scale(value: Any) -> float:
++    scale = _bounded(value, "scale", _MIN_PINCH_SCALE, _MAX_PINCH_SCALE, float)
++    if scale == 1:
++        raise OpticsError(Code.E0403, message="'scale' must not be 1: below 1 pinches in, above 1 spreads out")
++    return scale
++
++
+ HEAL_GUIDE = HealGuide(
+     target="""\
+ `press_element` is the main tool: give it the target's visible text and the framework locates it \
+@@ -615,8 +628,8 @@ class ActionKeyword:
+             with changing_screen(), self.driver.routed_to(getattr(result.strategy.element_source, "driver", None)):
+                 return act(result.value), None
+         except OpticsError as e:
+-            if e.code in (Code.E0405, Code.E0106):
+-                raise  # the action ran, or the device is gone: another result cannot do better
++            if e.code in (Code.E0105, Code.E0405, Code.E0106):
++                raise  # the driver cannot do it, the action ran, or the device is gone: another result cannot do better
+             error: Exception = e
+         except Exception as e:  # noqa: BLE001 - try the next strategy's result
+             error = e
+@@ -820,6 +833,91 @@ class ActionKeyword:
+             index=index, aoi=(aoi_x, aoi_y, aoi_width, aoi_height),
+         )
+ 
++    def _touch_point(self, located: Any) -> tuple[int, int]:
++        """Where a finger touches a locate result: a vision point as it is, an element handle at its centre."""
++        return located if isinstance(located, tuple) else self.driver.element_center(located)
++
++    def long_press_element(
++        self, element: str, duration: str = "1000", index: str = "0", aoi_x: str = "0", aoi_y: str = "0",
++        aoi_width: str = "100", aoi_height: str = "100", event_name: Optional[str] = None
++    ) -> None:
++        """
++        Press and hold an element, then lift the finger, to open a context menu or start a selection.
++
++        :param element: The element to hold (text, xpath or image).
++        :param duration: How long to hold, in milliseconds.
++        :param index: Index of the element if multiple matches are found.
++        :param aoi_x: X percentage of Area of Interest top-left corner (0-100). Default: 0.
++        :param aoi_y: Y percentage of Area of Interest top-left corner (0-100). Default: 0.
++        :param aoi_width: Width percentage of Area of Interest (0-100). Default: 100.
++        :param aoi_height: Height percentage of Area of Interest (0-100). Default: 100.
++        :param event_name: The event triggering the long press.
++        """
++        hold_ms = _gesture_ms(duration, "duration")
++
++        def act(located: Any) -> None:
++            point = self._touch_point(located)
++            internal_logger.info(f"Long pressing '{element}' at {point} for {hold_ms} ms")
++            self.driver.touch_gesture([[point]], hold_ms, 0, event_name=event_name)
++
++        self._locate_and_act(
++            element, "long_press_element", act, (duration,), index=index, aoi=(aoi_x, aoi_y, aoi_width, aoi_height),
++        )
++
++    def drag_element(
++        self, element: str, target: str, hold: str = "500", duration: str = "1000", index: str = "0",
++        event_name: Optional[str] = None
++    ) -> None:
++        """
++        Drag an element onto another element and drop it there.
++
++        :param element: The element to pick up (text, xpath or image).
++        :param target: The element to drop it on (text, xpath or image).
++        :param hold: How long to hold the element before moving, in milliseconds; reorderable lists need a long press.
++        :param duration: How long the move from element to target takes, in milliseconds.
++        :param index: Index of the element if multiple matches are found.
++        :param event_name: The event triggering the drag.
++        """
++        hold_ms, move_ms = _gesture_ms(hold, "hold"), _gesture_ms(duration, "duration")
++        drop = self._locate_and_act(target, "drag_element", self._touch_point)
++
++        def act(located: Any) -> None:
++            start = self._touch_point(located)
++            internal_logger.info(f"Dragging '{element}' from {start} to '{target}' at {drop}")
++            self.driver.touch_gesture([[start, drop]], hold_ms, move_ms, event_name=event_name)
++
++        self._locate_and_act(element, "drag_element", act, (target, hold, duration), index=index)
++
++    def pinch_element(
++        self, element: str, scale: str = "0.5", spread: str = "200", duration: str = "500", index: str = "0",
++        event_name: Optional[str] = None
++    ) -> None:
++        """
++        Pinch two fingers on an element: together to zoom out, apart to zoom in.
++
++        The fingers start ``spread`` pixels apart, level with the element's centre, and end
++        ``spread * scale`` pixels apart.
++
++        :param element: The element to pinch (text, xpath or image).
++        :param scale: The end gap over the start gap: below 1 pinches in, above 1 spreads out (0.1-10).
++        :param spread: The start gap between the fingers, in pixels.
++        :param duration: How long the fingers move, in milliseconds.
++        :param index: Index of the element if multiple matches are found.
++        :param event_name: The event triggering the pinch.
++        """
++        factor, gap = _pinch_scale(scale), _pixel(spread, "spread")
++        move_ms = _gesture_ms(duration, "duration")
++
++        def act(located: Any) -> None:
++            x, y = self._touch_point(located)
++            start, end = gap // 2, int(gap * factor) // 2
++            internal_logger.info(f"Pinching '{element}' at ({x}, {y}) from a {gap} px gap by {factor}")
++            self.driver.touch_gesture(
++                [[(x - start, y), (x - end, y)], [(x + start, y), (x + end, y)]], 0, move_ms, event_name=event_name
++            )
++
++        self._locate_and_act(element, "pinch_element", act, (scale, spread, duration), index=index)
++
+     def upload_file(self, element: str, paths: str, index: str = "0", event_name: Optional[str] = None) -> None:
+         """
+         Give files to a file field, or to the file chooser that an element opens when pressed.
+diff --git a/optics_framework/common/driver_interface.py b/optics_framework/common/driver_interface.py
+index 01f44e1..cb6d7d7 100644
+--- a/optics_framework/common/driver_interface.py
++++ b/optics_framework/common/driver_interface.py
+@@ -322,6 +322,17 @@ class DriverInterface(ABC):
+         """Show the pointer at ``point``, as fractions of the screen's width and height, without pressing; ``None`` moves it off the screen."""
+         self._unsupported("point_at")
+ 
++    def touch_gesture(
++        self, paths: list[list[tuple[int, int]]], hold_ms: int, move_ms: int, event_name: Optional[str] = None
++    ) -> None:
++        """Put one finger down at the first point of each path, hold it ``hold_ms``, move every finger through the
++        rest of its path at once over ``move_ms``, then lift them all. Every path has the same number of points."""
++        self._unsupported("touch_gesture")
++
++    def element_center(self, element: Any) -> tuple[int, int]:
++        """The centre of an element handle this driver's element sources return, in the coordinates gestures use."""
++        self._unsupported("element_center")
++
+     def window_titles(self) -> list[str]:
+         """The titles of the app's windows, or a browser's tabs, the one the session acts on first."""
+         self._unsupported("window_titles")
+diff --git a/optics_framework/engines/drivers/appium.py b/optics_framework/engines/drivers/appium.py
+index 93a70d1..cad14a2 100644
+--- a/optics_framework/engines/drivers/appium.py
++++ b/optics_framework/engines/drivers/appium.py
+@@ -1433,6 +1433,35 @@ class Appium(DriverInterface):
+         except Exception as e:
+             internal_logger.debug(f"Failed to scroll {direction}: {e}")
+ 
++    @supported_on(*MOBILE)
++    def touch_gesture(
++        self, paths: list[list[tuple[int, int]]], hold_ms: int, move_ms: int, event_name: Optional[str] = None
++    ) -> None:
++        driver = self._require_driver()
++        fingers = [PointerInput(interaction.POINTER_TOUCH, "finger0")]
++        actions = ActionBuilder(driver, mouse=fingers[0])
++        fingers += [actions.add_pointer_input(interaction.POINTER_TOUCH, f"finger{i}") for i in range(1, len(paths))]
++        step_ms = move_ms // max(1, len(paths[0]) - 1)
++        # W3C actions run tick by tick, so each finger gets the same sequence and they move together.
++        for finger, (start, *rest) in zip(fingers, paths):
++            finger.create_pointer_move(duration=0, x=start[0], y=start[1])
++            finger.create_pointer_down(button=0)
++            finger.create_pause(hold_ms / 1000)
++            for x, y in rest:
++                finger.create_pointer_move(duration=step_ms, x=x, y=y)
++            finger.create_pointer_up(0)
++        timestamp = self.event_sdk.get_current_time_for_events()
++        try:
++            actions.perform()
++        except WebDriverException as e:
++            raise OpticsError(Code.E0401, message="The touch gesture failed", cause=e) from e
++        if event_name:
++            self.event_sdk.capture_event_with_time_input(event_name, timestamp)
++
++    def element_center(self, element: Any) -> tuple[int, int]:
++        rect = element.rect
++        return rect["x"] + rect["width"] // 2, rect["y"] + rect["height"] // 2
++
+     @_on_tv
+     @supported_on(*POINTER)
+     def enter_text_element(self, element: Any, text: str | SpecialKey, event_name: Optional[str] = None) -> None:
+diff --git a/optics_framework/engines/drivers/playwright.py b/optics_framework/engines/drivers/playwright.py
+index 64cec8c..c51f6a4 100644
+--- a/optics_framework/engines/drivers/playwright.py
++++ b/optics_framework/engines/drivers/playwright.py
+@@ -819,6 +819,31 @@ class Playwright(DriverInterface):
+     def press_coordinates(self, x: int, y: int, event_name=None):
+         self.run(self._press_at(x, y))
+ 
++    def touch_gesture(self, paths, hold_ms, move_ms, event_name=None):
++        # Playwright's touchscreen only taps, so a held or moving finger is the mouse, which a phone profile lacks.
++        if self._touch or len(paths) != 1:
++            raise OpticsError(Code.E0105, message="Playwright drives gestures with one mouse pointer, on a desktop browser only.")
++        if event_name and self.event_sdk:
++            self.event_sdk.capture_event(event_name)
++        self.run(self._drag_mouse(paths[0], hold_ms, move_ms), timeout_s=self._call_budget_s((hold_ms + move_ms) / 1000))
++
++    async def _drag_mouse(self, path, hold_ms, move_ms):
++        (x, y), rest = path[0], path[1:]
++        await self.page.mouse.move(x, y)
++        await self.page.mouse.down()
++        await self.page.wait_for_timeout(hold_ms)
++        # Each step is one pointermove, so pages that track drags see the finger travel rather than jump.
++        steps = max(1, move_ms // 50)
++        for x, y in rest:
++            await self.page.mouse.move(x, y, steps=steps)
++        await self.page.mouse.up()
++
++    def element_center(self, element):
++        box = self.run(self._as_locator(element).bounding_box(timeout=self.element_timeout_s() * 1000))
++        if box is None:
++            raise OpticsError(Code.E0201, message="The element is not visible, so it has no centre to touch.")
++        return int(box["x"] + box["width"] / 2), int(box["y"] + box["height"] / 2)
++
+     def press_percentage_coordinates(self, px, py, repeat=1, event_name=None):
+         self.run(self._press_percentage_async(px, py, repeat))
+ 
+diff --git a/optics_framework/optics.py b/optics_framework/optics.py
+index 5c2bd09..cbef108 100644
+--- a/optics_framework/optics.py
++++ b/optics_framework/optics.py
+@@ -756,6 +756,71 @@ class Optics:
+             event_name=cast(Optional[str], event_name),
+         )
+ 
++    @keyword("Long Press Element")
++    @fallback_params
++    def long_press_element(
++        self,
++        element: fallback_str,
++        duration: fallback_str = "1000",
++        index: fallback_str = "0",
++        event_name: Optional[fallback_str] = None,
++    ) -> None:
++        """Press and hold an element for ``duration`` milliseconds."""
++        if not self.action_keyword:
++            raise ValueError(INVALID_SETUP)
++        self.action_keyword.long_press_element(
++            element=cast(str, element),
++            duration=cast(str, duration),
++            index=cast(str, index),
++            event_name=cast(Optional[str], event_name),
++        )
++
++    @keyword("Drag Element")
++    @fallback_params
++    def drag_element(
++        self,
++        element: fallback_str,
++        target: fallback_str,
++        hold: fallback_str = "500",
++        duration: fallback_str = "1000",
++        index: fallback_str = "0",
++        event_name: Optional[fallback_str] = None,
++    ) -> None:
++        """Drag an element onto a target element."""
++        if not self.action_keyword:
++            raise ValueError(INVALID_SETUP)
++        self.action_keyword.drag_element(
++            element=cast(str, element),
++            target=cast(str, target),
++            hold=cast(str, hold),
++            duration=cast(str, duration),
++            index=cast(str, index),
++            event_name=cast(Optional[str], event_name),
++        )
++
++    @keyword("Pinch Element")
++    @fallback_params
++    def pinch_element(
++        self,
++        element: fallback_str,
++        scale: fallback_str = "0.5",
++        spread: fallback_str = "200",
++        duration: fallback_str = "500",
++        index: fallback_str = "0",
++        event_name: Optional[fallback_str] = None,
++    ) -> None:
++        """Pinch two fingers on an element: a scale below 1 pinches in, above 1 spreads out."""
++        if not self.action_keyword:
++            raise ValueError(INVALID_SETUP)
++        self.action_keyword.pinch_element(
++            element=cast(str, element),
++            scale=cast(str, scale),
++            spread=cast(str, spread),
++            duration=cast(str, duration),
++            index=cast(str, index),
++            event_name=cast(Optional[str], event_name),
++        )
++
+     @keyword("Press Element With Index")
+     @fallback_params
+     def press_element_with_index(
+diff --git a/tests/integration/test_playwright_journey.py b/tests/integration/test_playwright_journey.py
+index 67a7503..6f4a4a5 100644
+--- a/tests/integration/test_playwright_journey.py
++++ b/tests/integration/test_playwright_journey.py
+@@ -488,6 +488,36 @@ async def test_stopping_mcp_closes_its_browsers():
+     assert "Session terminated successfully" in output
+ 
+ 
++@pytest.mark.parametrize("engine", JOURNEY_ENGINES)
++def test_a_journey_long_presses_and_drags_an_element_onto_another(tmp_path, engine):
++    project = _project(tmp_path, [
++        f"Launch App,{(FIXTURE / 'gestures.html').as_uri()}",
++        "Press Element,Hold me",
++        "Assert Presence,Tapped,2",
++        "Long Press Element,Hold me,800",
++        "Assert Presence,Held long,2",
++        "Drag Element,Task card,Done column",
++        "Assert Presence,Card moved to Done,2",
++    ], config=_browser_config(engine))
++    assert run_project(project, use_printer=False) is True
++
++
++@pytest.mark.parametrize(("step", "device"), [
++    ("Pinch Element,Done column,0.5", None),
++    ("Long Press Element,Hold me", "Pixel 7"),
++], ids=["two-fingers", "phone-profile"])
++def test_a_gesture_playwright_cannot_drive_fails_the_step(tmp_path, step, device):
++    project = _project(tmp_path, [
++        f"Launch App,{(FIXTURE / 'gestures.html').as_uri()}",
++        step,
++    ], config=_browser_config("chromium", device))
++    assert run_project(project, use_printer=False) is False
++    report = ElementTree.parse(tmp_path / "execution_output" / "junit_output.xml")
++    failed = report.find(f".//kw[@name='{step.split(',')[0]}'][@status='FAIL']")
++    assert failed is not None
++    assert "one mouse pointer" in failed.attrib["message"]
++
++
+ # A page without a meta viewport is zoomed out to fit the phone.
+ @pytest.mark.parametrize("page", ["phone.html", "desktop_site.html"])
+ @pytest.mark.parametrize("engine,device", TOUCH_PROFILES)
+diff --git a/tests/integration/web_fixture/gestures.html b/tests/integration/web_fixture/gestures.html
+new file mode 100644
+index 0000000..8e5f8ab
+--- /dev/null
++++ b/tests/integration/web_fixture/gestures.html
+@@ -0,0 +1,28 @@
++<!doctype html>
++<html lang="en">
++<head><meta charset="utf-8"><title>Gestures</title></head>
++<body>
++  <h1>Gestures</h1>
++  <button type="button" id="hold">Hold me</button>
++  <p id="held"></p>
++  <div id="card" style="width:120px;padding:12px;border:1px solid">Task card</div>
++  <div id="done" style="width:200px;height:80px;margin-top:120px;border:1px dashed">Done column</div>
++  <p id="dropped"></p>
++  <script>
++    let pressedAt = 0;
++    hold.addEventListener("pointerdown", () => { pressedAt = performance.now(); });
++    hold.addEventListener("pointerup", () => {
++      held.textContent = performance.now() - pressedAt >= 600 ? "Held long" : "Tapped";
++    });
++    let moves = 0;
++    card.addEventListener("pointerdown", () => { moves = 0; document.onpointermove = () => moves++; });
++    document.addEventListener("pointerup", (e) => {
++      if (!document.onpointermove) return;
++      document.onpointermove = null;
++      const box = done.getBoundingClientRect();
++      const inside = e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom;
++      if (inside && moves > 1) dropped.textContent = "Card moved to Done";
++    });
++  </script>
++</body>
++</html>
+diff --git a/tests/units/engines/drivers/test_appium_touch_gesture.py b/tests/units/engines/drivers/test_appium_touch_gesture.py
+new file mode 100644
+index 0000000..5ce0591
+--- /dev/null
++++ b/tests/units/engines/drivers/test_appium_touch_gesture.py
+@@ -0,0 +1,50 @@
++"""Touch gestures reach the Appium server as one W3C action with a touch pointer per finger."""
++import pytest
++
++from optics_framework.common.error import Code, OpticsError
++from tests.units.fake_appium import AppiumServer, started_driver
++
++ANDROID = {"platformName": "Android", "appium:automationName": "UiAutomator2", "appium:appPackage": "in.app"}
++MAC = {"platformName": "Mac", "automationName": "Xa11y", "app": "com.apple.calculator"}
++
++
++def _fingers(server):
++    """Each pointer the server got: its kind and its moves, downs, pauses and ups in order."""
++    [(_, params)] = server.commands("actions")
++    return [
++        (source["parameters"]["pointerType"], [
++            (a["type"], a.get("x"), a.get("y"), a.get("duration")) for a in source["actions"]
++        ])
++        for source in params["actions"] if source["type"] == "pointer"
++    ]
++
++
++@pytest.mark.parametrize(("paths", "hold_ms", "move_ms", "expected"), [
++    ([[(50, 60)]], 800, 0, [
++        ("touch", [("pointerMove", 50, 60, 0), ("pointerDown", None, None, 0), ("pause", None, None, 800),
++                   ("pointerUp", None, None, 0)]),
++    ]),
++    ([[(10, 20), (300, 400)]], 500, 1000, [
++        ("touch", [("pointerMove", 10, 20, 0), ("pointerDown", None, None, 0), ("pause", None, None, 500),
++                   ("pointerMove", 300, 400, 1000), ("pointerUp", None, None, 0)]),
++    ]),
++    ([[(400, 500), (450, 500)], [(600, 500), (550, 500)]], 0, 500, [
++        ("touch", [("pointerMove", 400, 500, 0), ("pointerDown", None, None, 0), ("pause", None, None, 0),
++                   ("pointerMove", 450, 500, 500), ("pointerUp", None, None, 0)]),
++        ("touch", [("pointerMove", 600, 500, 0), ("pointerDown", None, None, 0), ("pause", None, None, 0),
++                   ("pointerMove", 550, 500, 500), ("pointerUp", None, None, 0)]),
++    ]),
++], ids=["long-press", "drag", "pinch"])
++def test_a_gesture_moves_every_finger_in_one_action(monkeypatch, paths, hold_ms, move_ms, expected):
++    server = AppiumServer()
++    started_driver(monkeypatch, server, ANDROID).touch_gesture(paths, hold_ms, move_ms)
++    assert _fingers(server) == expected
++
++
++def test_a_desktop_session_refuses_touch_gestures(monkeypatch):
++    server = AppiumServer()
++    driver = started_driver(monkeypatch, server, MAC)
++    with pytest.raises(OpticsError) as caught:
++        driver.touch_gesture([[(1, 2)]], 800, 0)
++    assert caught.value.code == Code.E0105
++    assert server.commands("actions") == []
